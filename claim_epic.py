@@ -43,6 +43,8 @@ OCR_FIX = str.maketrans({"増": "增", "獲": "獲", "內": "內", "内": "內",
 
 TASK_NAME = "Epic 免費遊戲自動領取"
 RUN_DELAY = datetime.timedelta(minutes=10)  # 換檔後多等幾分鐘再領
+RETRY_DELAY = datetime.timedelta(hours=12)  # 失敗後隔多久重試
+RETRY_FLAG = BASE / "retry_pending.txt"  # 存在代表這次是重試，再失敗就不重試了
 next_switch = None  # 目前免費遊戲的截止時間（＝下一套開放領取的時間）
 
 if sys.stdout:  # 用 pythonw 執行時沒有主控台
@@ -75,7 +77,14 @@ def focus(w):
     if w.is_minimized() or not w.is_visible():
         w.restore()
     w.maximize()
-    w.set_focus()
+    for _ in range(3):
+        try:
+            w.set_focus()
+            break
+        except Exception:  # Windows 有時拒絕切換前景（例如剛解除鎖定），稍等再試
+            time.sleep(2)
+    else:
+        log("無法切換到前景，改用最上層視窗繼續")
     set_topmost(w, True)  # 避免被其他「最上層」視窗擋住按鈕
     time.sleep(1)
 
@@ -211,18 +220,25 @@ def parse_end_time(lines):
     return None
 
 
-def schedule_next(dt):
-    """把排程改成：下一套開放後 10 分鐘執行一次，另保留每週五中午當備援"""
-    when = (dt + RUN_DELAY).strftime("%Y-%m-%dT%H:%M:%S")
+def schedule_once(times):
+    """加入單次執行的時間；保留每週五中午的備援和其他還沒到的單次排程"""
+    times = sorted({t.replace(second=0, microsecond=0) for t in times})
+    new = "".join(f"$t += New-ScheduledTaskTrigger -Once -At '{t:%Y-%m-%dT%H:%M:%S}';" for t in times)
     ps = (
-        f"$t1 = New-ScheduledTaskTrigger -Once -At '{when}';"
-        "$t2 = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Friday -At 12:00;"
-        f"Set-ScheduledTask -TaskName '{TASK_NAME}' -Trigger $t1,$t2 | Out-Null"
+        f"$task = Get-ScheduledTask -TaskName '{TASK_NAME}';"
+        "$t = @($task.Triggers | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskTimeTrigger' -and"
+        " [datetime]$_.StartBoundary -gt (Get-Date) });"
+        f"{new}"
+        "$t += New-ScheduledTaskTrigger -Weekly -DaysOfWeek Friday -At 12:00;"
+        "$seen = @{}; $t = @($t | Where-Object { $k = [string]$_.StartBoundary + $_.CimClass.CimClassName;"
+        " if ($seen[$k]) { $false } else { $seen[$k] = 1; $true } });"
+        f"Set-ScheduledTask -TaskName '{TASK_NAME}' -Trigger $t | Out-Null"
     )
     r = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
                        capture_output=True, text=True, creationflags=0x08000000)
     if r.returncode == 0:
-        log(f"下次自動執行：{dt + RUN_DELAY:%Y-%m-%d %H:%M}")
+        for t in times:
+            log(f"下次自動執行：{t:%Y-%m-%d %H:%M}")
     else:
         log(f"更新排程失敗：{r.stderr.strip()}")
 
@@ -310,23 +326,65 @@ def claim_current_page(w, title):
     return "claimed", title
 
 
+def screen_locked():
+    """鎖定畫面時無法取得輸入桌面，也就無法截圖點選"""
+    desk = ctypes.windll.user32.OpenInputDesktop(0, False, 0x100)  # DESKTOP_SWITCHDESKTOP
+    if not desk:
+        return True
+    ctypes.windll.user32.CloseDesktop(desk)
+    return False
+
+
 def main():
     log("===== 開始 =====")
+    retrying = RETRY_FLAG.exists()
+    RETRY_FLAG.unlink(missing_ok=True)
+
+    if screen_locked():
+        code, msg = 1, None  # 鎖定時沒人看得到，不跳視窗
+        log("螢幕鎖定中，無法操作")
+    else:
+        try:
+            code, msg = claim_all()
+        except Exception as e:
+            log(f"錯誤：{e!r}")
+            code, msg = 1, f"領取程式發生錯誤：\n{e!r}"
+
+    # 先更新排程再跳通知，避免通知視窗沒人按掉而卡住
+    times = []
+    if next_switch and next_switch > datetime.datetime.now():
+        times.append(next_switch + RUN_DELAY)
+    if code != 0:
+        if retrying:
+            log("重試仍然失敗，等下次排程")
+        else:
+            retry_at = datetime.datetime.now() + RETRY_DELAY
+            RETRY_FLAG.write_text(f"{retry_at:%Y-%m-%d %H:%M}", encoding="utf-8")
+            times.append(retry_at)
+            log(f"失敗，{retry_at:%m/%d %H:%M} 再試一次")
+            if msg:
+                msg += f"\n\n將於 {retry_at:%m/%d %H:%M} 自動再試一次。"
+    if times:
+        schedule_once(times)
+    if msg:
+        notify(msg)
+    return code
+
+
+def claim_all():
+    """回傳 (結束代碼, 要通知的訊息)"""
     os.startfile(STORE_URI)
     w = get_window()
     time.sleep(10)  # 等啟動器載入
     focus(w)
     blockers = minimize_topmost_blockers(w)
-    focus(w)
-
     claimed, owned = [], []
     try:
+        focus(w)
         return run(w, claimed, owned)
     finally:
         set_topmost(w, False)
         restore_windows(blockers)
-        if next_switch and next_switch > datetime.datetime.now():
-            schedule_next(next_switch)
 
 
 def run(w, claimed, owned):
@@ -350,17 +408,13 @@ def run(w, claimed, owned):
             index += 1
     except NeedsHuman as e:
         log(f"需要手動處理：{e}")
-        notify(f"需要你手動處理：\n{e}")
-        return 1
+        return 1, f"需要你手動處理：\n{e}"
     except Exception as e:
         log(f"錯誤：{e!r}")
-        notify(f"領取程式發生錯誤：\n{e!r}")
-        return 1
+        return 1, f"領取程式發生錯誤：\n{e!r}"
 
     log(f"完成：新領取 {len(claimed)} 款，已擁有 {len(owned)} 款")
-    if claimed:
-        notify("已領取：\n" + "\n".join(claimed))
-    return 0
+    return 0, ("已領取：\n" + "\n".join(claimed)) if claimed else None
 
 
 if __name__ == "__main__":
